@@ -1,0 +1,92 @@
+# Temporary, fork only: real runs of the install scripts on a GitHub runner.
+# HEAD~2 is upstream main, HEAD~1 is the fix commit.
+name: proof
+on:
+  push:
+    branches: [proof-install-incomplete-download]
+permissions:
+  contents: read
+jobs:
+  script-check:
+    # the repository's own check from .github/workflows/script.yml, on the fixed script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check Install Script
+        run: static/script/install.sh
+      - run: ls -l /usr/local/bin/vela && sha256sum /usr/local/bin/vela
+
+  cut:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+      - name: old and new scripts side by side
+        run: |
+          mkdir old new
+          for f in install install-velad install-kubectl-vela; do
+            git show HEAD~2:static/script/$f.sh > old/$f.sh
+            git show HEAD~1:static/script/$f.sh > new/$f.sh
+          done
+          wc -c old/* new/*; sha256sum old/* new/*
+      - name: "upstream main, cut after the downloadFile line: exit 0, no vela"
+        run: |
+          set +e
+          sed -n 200p old/install.sh
+          head -n 200 old/install.sh | bash -s 1.12.0; rc=$?
+          echo "exit $rc"
+          command -v vela; found=$?
+          ls /tmp | grep vela-install; left=$?
+          echo "vela on PATH: $([ $found = 0 ] && echo yes || echo no); temporary folder left: $([ $left = 0 ] && echo yes || echo no)"
+          [ $rc = 0 ] && [ $found != 0 ]
+      - name: "fix branch, same cut (6 lines further down): syntax error, nothing runs"
+        run: |
+          set +e
+          sed -n 206p new/install.sh
+          head -n 206 new/install.sh | bash -s 1.12.0; rc=$?
+          echo "exit $rc"
+          command -v vela; found=$?
+          [ $rc != 0 ] && [ $found != 0 ]
+
+  complete:
+    # complete runs, upstream main against the fix branch: same output, same exit code, same installed file
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {script: install, bin: vela, args: "1.12.0"}
+          - {script: install, bin: vela, args: ""}
+          - {script: install-velad, bin: velad, args: ""}
+          - {script: install-kubectl-vela, bin: kubectl-vela, args: "1.12.0"}
+          - {script: install-kubectl-vela, bin: kubectl-vela, args: ""}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+      - name: compare
+        env:
+          S: ${{ matrix.script }}
+          B: ${{ matrix.bin }}
+          A: ${{ matrix.args }}
+        run: |
+          set +e
+          mkdir old new
+          git show HEAD~2:static/script/$S.sh > old/$S.sh; git show HEAD~1:static/script/$S.sh > new/$S.sh
+          chmod +x old/$S.sh new/$S.sh
+          bad=0
+          for way in pipe file; do
+            for v in old new; do
+              sudo rm -f /usr/local/bin/$B
+              if [ $way = pipe ]; then cat $v/$S.sh | bash -s $A > out-$v-$way.txt 2>&1; else $v/$S.sh $A > out-$v-$way.txt 2>&1; fi
+              rc=$?
+              # install-velad.sh calls curl without -s: its progress meter differs from run to run, so take it out
+              tr '\r' '\n' < out-$v-$way.txt | grep -vE '^ *[0-9]+ +[0-9.]+[kMG]? +[0-9]+ |% Total|Dload' > t && mv t out-$v-$way.txt
+              echo "exit $rc" >> out-$v-$way.txt
+              sha256sum /usr/local/bin/$B 2>&1 | tee -a out-$v-$way.txt
+            done
+            echo "===== $S $A, $way: output of the old script"; cat out-old-$way.txt
+            if diff out-old-$way.txt out-new-$way.txt; then echo "===== $way: new script gives the same output, exit code and file"; else echo "===== $way: DIFFERENT"; bad=1; fi
+          done
+          exit $bad
